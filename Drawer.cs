@@ -13,7 +13,7 @@ using System.Runtime.InteropServices;
 using System.Diagnostics;
 using F=System.Windows.Forms;
 
-[assembly:System.Reflection.AssemblyVersion("0.0.1.0")]
+[assembly:System.Reflection.AssemblyVersion("0.0.2.0")]
 [assembly:System.Reflection.AssemblyProduct("Windows桌面抽屉")]
 [assembly:System.Reflection.AssemblyTitle("Windows桌面抽屉")]
 class Drawer:Window {
@@ -51,7 +51,7 @@ class Drawer:Window {
  [DllImport("user32.dll")]static extern bool DestroyIcon(IntPtr h);
  Dictionary<string,ImageSource> cache=new Dictionary<string,ImageSource>();
  ImageSource IconFor(string p){
- ImageSource src;if(cache.TryGetValue(p,out src))return src;
+ ImageSource src;if(cache.TryGetValue(p,out src))return src;if(cache.Count>1600)cache.Clear();
  Info i;SHGetFileInfo(p,0,out i,(uint)Marshal.SizeOf(typeof(Info)),256);
  if(i.icon==IntPtr.Zero)return Imaging.CreateBitmapSourceFromHIcon(System.Drawing.SystemIcons.Application.Handle,Int32Rect.Empty,null);
  try{src=Imaging.CreateBitmapSourceFromHIcon(i.icon,Int32Rect.Empty,null);src.Freeze();return cache[p]=src;}finally{DestroyIcon(i.icon);}}
@@ -184,7 +184,7 @@ class Drawer:Window {
  var menu=new ContextMenu();menu.Items.Add(new MenuItem{Header="已选 "+selected.Count+" 项",IsEnabled=false});
  foreach(var group in groups){
  var g=group;var mi=new MenuItem{Header=new TextBlock{Text="加入分组 · "+g.Name}};
- mi.Click+=delegate{if(hidden.RemoveWhere(x=>selected.Contains(x))>0)WriteHidden();g.Paths.UnionWith(selected);PersistGroups();SelectTab(groups.IndexOf(g)+5);};menu.Items.Add(mi);}
+ mi.Click+=delegate{if(hidden.RemoveWhere(x=>selected.Contains(x))>0)WriteHidden();var added=selected.ToArray();SelectTab(groups.IndexOf(g)+5);Add(added);};menu.Items.Add(mi);}
  var create=new MenuItem{Header="新建分组并加入…"};
  create.Click+=delegate{var paths=selected.ToArray();int n=groups.Count;EditGroup(null);if(groups.Count>n)Add(paths);};menu.Items.Add(create);
  if(category>=5){var remove=new MenuItem{Header="从当前分组移除所选项"};remove.Click+=delegate{groups[category-5].Paths.ExceptWith(selected);PersistGroups();RenderItems();};menu.Items.Add(remove);}
@@ -384,12 +384,100 @@ class Drawer:Window {
  if(p==Path.Combine(Environment.SystemDirectory,"calc.exe"))return "计算器";
  string n=Path.GetFileName(p);return n==""?p:Kind(p)==1?Path.GetFileNameWithoutExtension(n):n;}
  void FocusSearch(){Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(()=>{if(opened&&body.IsVisible){query.Focus();Keyboard.Focus(query);}}));}
- void RenderItems(){selected.Clear();anchor=-1;
+ // Immutable directory snapshots are shared by the indexer and query workers.
+ sealed class FolderNames{
+ public string DirectoryPath;
+ public string[] Names; public string SearchText;
+ }
+ volatile FolderNames[] index=new FolderNames[0];
+ volatile int indexedFolders;
+ volatile bool scanning;
+ volatile int generation;
+ volatile bool stopped;
+ DispatcherTimer indexTimer=new DispatcherTimer{Interval=TimeSpan.FromMinutes(15)};
+ DispatcherTimer searchDelay=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(65)};
+ void StartIndex(){
+ if(scanning||stopped)return;
+ scanning=true;
+ var worker=new System.Threading.Thread(new System.Threading.ThreadStart(Scan));
+ worker.IsBackground=true;worker.Priority=System.Threading.ThreadPriority.BelowNormal;worker.Start();
+ }
+ void Scan(){
+ try{
+ var pending=new Queue<string>();
+ var seen=new HashSet<string>(ci);
+ var data=new List<FolderNames>();bool first=index.Length==0;
+ var clock=Stopwatch.StartNew();
+ foreach(var p in new[]{desktopPath,docsPath,Environment.GetFolderPath(Environment.SpecialFolder.Programs),Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),photosPath})
+ if(!string.IsNullOrWhiteSpace(p))pending.Enqueue(p);
+ foreach(var drive in DriveInfo.GetDrives()){
+ try{if(drive.DriveType==DriveType.Fixed&&drive.IsReady)pending.Enqueue(drive.Name);}catch(IOException){}}
+ while(pending.Count!=0&&!stopped){
+ string path=pending.Dequeue();
+ if(!seen.Add(path))continue;
+ try{
+ var names=new List<string>();
+ foreach(var entry in new DirectoryInfo(path).EnumerateFileSystemInfos()){
+ if(stopped)return;
+ var flags=entry.Attributes;
+ if((flags&(FileAttributes.Hidden|FileAttributes.System))!=0)continue;
+ names.Add(entry.Name);
+ if((flags&FileAttributes.Directory)!=0&&(flags&FileAttributes.ReparsePoint)==0)pending.Enqueue(entry.FullName);
+ }
+ if(names.Count>0)data.Add(new FolderNames{DirectoryPath=path,Names=names.ToArray(),SearchText=string.Join("\n",names).ToUpperInvariant()});
+ }catch(UnauthorizedAccessException){}catch(IOException){}catch(System.Security.SecurityException){}catch(ArgumentException){}
+ if(first&&clock.ElapsedMilliseconds>1500){index=data.ToArray();indexedFolders=index.Length;clock.Restart();RefreshQuery();}
+ }
+ if(!stopped)index=data.ToArray();
+ }catch(Exception ex){Debug.WriteLine(ex.Message);}
+ finally{scanning=false;RefreshQuery();}
+ }
+ void RefreshQuery(){
+ if(stopped||Dispatcher.HasShutdownStarted)return;
+ Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{
+ if(opened&&query.Text.Trim().Length>0&&selected.Count==0&&scroll.VerticalOffset<1)RenderItems();
+ }));
+ }
+ void QueueQuery(){generation++;searchDelay.Stop();searchDelay.Start();}
+ void SearchDisk(){
+ searchDelay.Stop();string keyword=query.Text.Trim().Replace('/','\\');
+ if(keyword.Length==0)return;
+ var snapshot=index;int ticket=generation;
+ System.Threading.ThreadPool.QueueUserWorkItem(delegate{
+ var exact=new List<string>();var starts=new List<string>();var contains=new List<string>();
+ string upper=keyword.ToUpperInvariant();bool byPath=keyword.Contains("\\");
+ foreach(var folder in snapshot){
+ if(stopped||ticket!=generation)return;
+ if(!byPath&&folder.SearchText.IndexOf(upper,StringComparison.Ordinal)<0)continue;
+ foreach(string name in folder.Names){
+ string key=byPath?Path.Combine(folder.DirectoryPath,name):name;
+ int hit=key.IndexOf(keyword,StringComparison.OrdinalIgnoreCase);
+ if(hit<0)continue;
+ var bucket=hit!=0?contains:key.Length==keyword.Length?exact:starts;
+ if(bucket.Count<100)bucket.Add(Path.Combine(folder.DirectoryPath,name));
+ }
+ }
+ var matches=exact.Concat(starts).Concat(contains).Where(p=>File.Exists(p)||Directory.Exists(p)).Take(61).ToArray();
+ if(stopped||ticket!=generation)return;
+ Dispatcher.BeginInvoke(new Action(()=>{
+ if(ticket!=generation||selected.Count>0)return;
+ var extra=matches.Except(results,ci).Take(60).ToList();
+ if(extra.Count>0){
+ if(results.Count==0)tiles.Children.Clear();
+ foreach(var p in extra){results.Add(p);AppendTile(p,keyword);}
+ }
+ count.Text=results.Count+" 项"+(scanning?" · 已扫 "+indexedFolders+" 目录":matches.Length>60?" · 前 60 个磁盘结果":"");
+ if(results.Count==0&&tiles.Children.Count>0)((TextBlock)tiles.Children[0]).Text=scanning?"正在建立本机索引，可继续输入…":"未找到匹配项，换个关键词试试";
+ }));
+ });
+ }
+ void RenderItems(){generation++;searchDelay.Stop();selected.Clear();anchor=-1;
  string q=query.Text.Trim();
  for(int j=0;j<tabs.Count;j++){tabs[j].Background=B(category==j?"#396CE0":"Transparent");}
- results=(category==4?live.OrderBy(p=>Path.GetFileName(p),ci).AsEnumerable():Catalog()).Where(p=>(category==4||category==0||(category>=5?groups[category-5].Paths.Contains(p):Kind(p)==category))&&(q.Length==0||(Display(p)+" "+p).IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0)).OrderByDescending(p=>q.Length>0&&Display(p).StartsWith(q,StringComparison.OrdinalIgnoreCase)).ToList();
+ results=(q.Length==0&&category==4?live.OrderBy(p=>Path.GetFileName(p),ci).AsEnumerable():Catalog()).Where(p=>(q.Length!=0||category==4||category==0||(category>=5?groups[category-5].Paths.Contains(p):Kind(p)==category))&&(q.Length==0||(Display(p)+" "+p).IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0)).OrderByDescending(p=>q.Length>0&&Display(p).StartsWith(q,StringComparison.OrdinalIgnoreCase)).ToList();
  scroll.ScrollToTop();tiles.Children.Clear();count.Text=results.Count+" 项";
- foreach(var path in results){
+ foreach(var path in results)AppendTile(path,q);if(q.Length>0){QueueQuery();count.Text="全局搜索中…";} if(results.Count==0){var hint=Label(q.Length>0?"正在搜索本机…":category>=5&&q==""?"拖入文件或快捷方式，或在“全部”中右键项目 → 管理分组":items.Count>0?"没有匹配项，试试其他关键词或分类":"把应用快捷方式、文件或文件夹拖到这里",15,"#D8E8FF");hint.Margin=new Thickness(18,48,0,0);tiles.Children.Add(hint);}}
+ void AppendTile(string path,string q){
  string p=path;var tile=Box(16,"#10FFFFFF");tile.Height=86;tile.Margin=new Thickness(4);var normal=B(q!=""&&p==results[0]?"#54498AFF":"#10FFFFFF");tile.Background=normal;tile.Cursor=Cursors.Hand;tile.ToolTip=new TextBlock{Text=Display(p)+Environment.NewLine+p,TextWrapping=TextWrapping.Wrap,MaxWidth=460};ToolTipService.SetInitialShowDelay(tile,300);
  var stack=new StackPanel{Margin=new Thickness(5,7,5,0)};
  stack.Children.Add(new Image{Source=IconFor(p),Width=36,Height=36,Margin=new Thickness(0,0,0,4)});
@@ -398,9 +486,8 @@ class Drawer:Window {
  tile.MouseLeftButtonUp+=(o,e)=>{e.Handled=true;if((Keyboard.Modifiers&(ModifierKeys.Control|ModifierKeys.Shift))!=0)SelectItem(p,(Keyboard.Modifiers&ModifierKeys.Shift)!=0);else Run(p,false);};
  tile.PreviewMouseRightButtonDown+=delegate{
  var m=new ContextMenu();Action<string,Action> entry=(s,a)=>{var mi=new MenuItem{Header=s};mi.Click+=delegate{a();};m.Items.Add(mi);};
- entry("打开",()=>Run(p,false));entry("打开所在位置",()=>Run(p,true));entry("移到最前",()=>Save(new[]{p}.Concat(items.Where(x=>x!=p)).ToList()));if(groups.Count>0)GroupMenu(m,p);if(hidden.Contains(p))entry("恢复到全部",()=>Add(new[]{p}));else entry(live.Contains(p)?"从全部隐藏":"从抽屉移除",()=>RemoveItem(p));
+ entry("打开",()=>Run(p,false));entry("打开所在位置",()=>Run(p,true));if(!items.Contains(p,ci)&&!live.Contains(p)){entry("加入抽屉",()=>{category=0;Add(new[]{p});});if(category>=5)entry("加入当前分组",()=>Add(new[]{p}));}else{entry("移到最前",()=>Save(new[]{p}.Concat(items.Where(x=>x!=p)).ToList()));if(groups.Count>0)GroupMenu(m,p);if(hidden.Contains(p))entry("恢复到全部",()=>Add(new[]{p}));else entry(live.Contains(p)?"从全部隐藏":"从抽屉移除",()=>RemoveItem(p));}
  BatchMenu(tile,p,m);};tiles.Children.Add(tile);}
- if(results.Count==0){var hint=Label(category>=5&&q==""?"拖入文件或快捷方式，或在“全部”中右键项目 → 管理分组":items.Count>0?"没有匹配项，试试其他关键词或分类":"把应用快捷方式、文件或文件夹拖到这里",15,"#D8E8FF");hint.Margin=new Thickness(18,48,0,0);tiles.Children.Add(hint);}}
  Border handle;
  DockPanel body;
  StackPanel settings;
@@ -675,9 +762,9 @@ class Drawer:Window {
  };
  DockPanel.SetDock(options,Dock.Right);row.Children.Add(options);
  var label=Label("打开时显示　",14,"White");DockPanel.SetDock(label,Dock.Right);row.Children.Add(label);row.Children.Add(auto);
- } const string ReleasePage="https://github.com/XIYUENANXI/Windows-Desktop-Drawer/releases/latest";
- const string LatestApi="https://api.github.com/repos/XIYUENANXI/Windows-Desktop-Drawer/releases/latest";
- readonly Version currentVersion=new Version(0,0,1);
+ } const string ReleasePage="https://github.com/scallionwonton/Windows-Desktop-Drawer/releases/latest";
+ const string LatestApi="https://api.github.com/repos/scallionwonton/Windows-Desktop-Drawer/releases/latest";
+ readonly Version currentVersion=new Version(0,0,2);
  Version availableVersion;
  bool checking;
  Border updateButton;
@@ -700,7 +787,7 @@ class Drawer:Window {
  Version latest=null;
  try{
  var request=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(LatestApi);
- request.UserAgent="Windows-Desktop-Drawer/0.0.1";
+ request.UserAgent="Windows-Desktop-Drawer/0.0.2";
  request.Accept="application/vnd.github+json";request.Timeout=8000;request.ReadWriteTimeout=8000;
  request.AllowAutoRedirect=false;
  using(var response=request.GetResponse())
@@ -724,7 +811,7 @@ class Drawer:Window {
  var row=new DockPanel();settings.Children.Add(row);
  var quit=ButtonBox("退出程序",ExitDrawer);((TextBlock)quit.Child).Foreground=B("#FFB6B6");DockPanel.SetDock(quit,Dock.Right);row.Children.Add(quit);
  var back=ButtonBox("返回抽屉",()=>Toggle(true));DockPanel.SetDock(back,Dock.Right);row.Children.Add(back);
- var bg=ButtonBox("面板背景",BackgroundPage);DockPanel.SetDock(bg,Dock.Right);row.Children.Add(bg);var custom=ButtonBox("自定义图片",PicturePage);DockPanel.SetDock(custom,Dock.Right);row.Children.Add(custom);updateButton=ButtonBox("检查更新",()=>CheckUpdate(true));DockPanel.SetDock(updateButton,Dock.Right);row.Children.Add(updateButton);UpdateLabel();row.Children.Add(Label("抽屉设置   ·   0.0.1",21,"White"));
+ var bg=ButtonBox("面板背景",BackgroundPage);DockPanel.SetDock(bg,Dock.Right);row.Children.Add(bg);var custom=ButtonBox("自定义图片",PicturePage);DockPanel.SetDock(custom,Dock.Right);row.Children.Add(custom);updateButton=ButtonBox("检查更新",()=>CheckUpdate(true));DockPanel.SetDock(updateButton,Dock.Right);row.Children.Add(updateButton);UpdateLabel();row.Children.Add(Label("抽屉设置   ·   0.0.2",21,"White"));
  var auto=new CheckBox{Content="开机自启　·　登录 Windows 后收起运行",Foreground=Brushes.White,FontSize=14,Margin=new Thickness(0,14,0,12)};
  using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(runKey))auto.IsChecked=key!=null&&key.GetValue(runName)!=null;
  auto.Click+=delegate{try{using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(runKey)){
@@ -794,8 +881,8 @@ class Drawer:Window {
  var line=new DockPanel{Margin=new Thickness(14,0,10,0)};field.Child=line;
  var lens=Label("\uE721",17,"#97DFFF");lens.FontFamily=new FontFamily("Segoe MDL2 Assets");lens.Margin=new Thickness(0,0,10,0);line.Children.Add(lens);
  var clear=ButtonBox("×",()=>{query.Clear();FocusSearch();});clear.VerticalAlignment=VerticalAlignment.Center;clear.Padding=new Thickness(7,2,7,2);DockPanel.SetDock(clear,Dock.Right);line.Children.Add(clear);
- var input=new Grid();line.Children.Add(input);var placeholder=Label("搜索抽屉中的应用、文件和文件夹",15,"#ADC0DA");placeholder.Margin=new Thickness(2,0,0,0);placeholder.IsHitTestVisible=false;input.Children.Add(placeholder);input.Children.Add(query);
- System.Windows.Automation.AutomationProperties.SetName(query,"搜索抽屉");
+ var input=new Grid();line.Children.Add(input);var placeholder=Label("全局搜索应用、文件夹和文件",15,"#ADC0DA");placeholder.Margin=new Thickness(2,0,0,0);placeholder.IsHitTestVisible=false;input.Children.Add(placeholder);input.Children.Add(query);
+ System.Windows.Automation.AutomationProperties.SetName(query,"全局搜索");
  var filters=new DockPanel{Margin=new Thickness(0,0,12,10),LastChildFill=false};DockPanel.SetDock(filters,Dock.Top);body.Children.Add(filters);
  count=Label("",13,"#C0D4FA");DockPanel.SetDock(count,Dock.Right);
  var plus=ButtonBox("＋",()=>EditGroup(null));plus.ToolTip="新建分组";plus.CornerRadius=new CornerRadius(16);DockPanel.SetDock(plus,Dock.Right);filters.Children.Add(plus);
@@ -827,11 +914,11 @@ class Drawer:Window {
  handle.LostMouseCapture+=delegate{if(held&&moving)SavePrefs();held=false;};
  timer.Interval=TimeSpan.FromMilliseconds(160);timer.Tick+=delegate{Watch();};timer.Start(); AllowDrop=true;DragOver+=(o,e)=>{if(e.Data.GetDataPresent(DataFormats.FileDrop)){e.Effects=DragDropEffects.Link;if(!opened)Toggle(true);}else e.Effects=DragDropEffects.None;e.Handled=true;};
  Drop+=(o,e)=>{var paths=e.Data.GetData(DataFormats.FileDrop) as string[];if(paths!=null)Add(paths);e.Handled=true;};
- PreviewKeyDown+=PasteItems;Deactivated+=delegate{if(!exiting&&opened&&!busy&&!held)Toggle(false);};KeyDown+=(o,e)=>{if(e.Key==Key.F&&Keyboard.Modifiers==ModifierKeys.Control&&body.IsVisible){query.Focus();query.SelectAll();e.Handled=true;}else if(e.Key==Key.F5){cache.Clear();kinds.Clear();refreshIcons=true;RefreshDesktop(false);}else if(e.Key==Key.Escape){if(dragged!=null)EndTab(false);else if(settings.IsVisible)Toggle(true);else if(selected.Count>0){selected.Clear();anchor=-1;Highlight();}else if(query.Text.Length>0)query.Clear();else Toggle(false);}};
+ PreviewKeyDown+=PasteItems;Deactivated+=delegate{if(!exiting&&opened&&!busy&&!held)Toggle(false);};KeyDown+=(o,e)=>{if(e.Key==Key.F&&Keyboard.Modifiers==ModifierKeys.Control&&body.IsVisible){query.Focus();query.SelectAll();e.Handled=true;}else if(e.Key==Key.F5){StartIndex();cache.Clear();kinds.Clear();refreshIcons=true;RefreshDesktop(false);}else if(e.Key==Key.Escape){if(dragged!=null)EndTab(false);else if(settings.IsVisible)Toggle(true);else if(selected.Count>0){selected.Clear();anchor=-1;Highlight();}else if(query.Text.Length>0)query.Clear();else Toggle(false);}};
  Closing+=(o,e)=>{if(!exiting){e.Cancel=true;Toggle(false);}};
  var menu=new F.ContextMenuStrip();menu.Items.Add("打开抽屉",null,delegate{Toggle(true);});menu.Items.Add("设置",null,delegate{Settings();});menu.Items.Add("退出",null,delegate{ExitDrawer();});
  tray.Icon=new System.Drawing.Icon(typeof(Drawer).Assembly.GetManifestResourceStream("Drawer.ico"),F.SystemInformation.SmallIconSize);tray.Text=Title;tray.ContextMenuStrip=menu;tray.MouseClick+=(o,e)=>{if(e.Button==F.MouseButtons.Left)Toggle(true);};tray.Visible=true;
- Closed+=delegate{StopDesktop();tray.Dispose();};
+ Closed+=delegate{stopped=true;StopDesktop();tray.Dispose();};
  SystemParameters.StaticPropertyChanged+=(o,e)=>{if(e.PropertyName=="WorkArea")Place();};
  ReadPrefs();LoadPictures();ApplyScene();Place();if(File.Exists(file))items=File.ReadAllLines(file).Where(x=>x.Length>0).ToList();
  else items=new List<string>{Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),Path.Combine(Environment.SystemDirectory,"notepad.exe"),Path.Combine(Environment.SystemDirectory,"calc.exe")};
@@ -844,8 +931,11 @@ class Drawer:Window {
  using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,"DeskDrawerShowCN")){
  var app=new Application();var w=new Drawer();
  var poll=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(220)};poll.Tick+=delegate{if(signal.WaitOne(0))w.Toggle(true);};poll.Start();
- app.MainWindow=w;w.CheckUpdate(false);if(!Environment.GetCommandLineArgs().Contains("--silent"))w.Toggle(true);else w.Watch();app.Run();}}}
+ app.MainWindow=w;w.searchDelay.Tick+=delegate{w.SearchDisk();};w.indexTimer.Tick+=delegate{w.StartIndex();};w.indexTimer.Start();w.StartIndex();w.CheckUpdate(false);if(!Environment.GetCommandLineArgs().Contains("--silent"))w.Toggle(true);else w.Watch();app.Run();}}}
 }
+
+
+
 
 
 

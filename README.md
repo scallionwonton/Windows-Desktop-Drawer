@@ -4,11 +4,11 @@
 
 把常用的应用、文件和文件夹放在屏幕边缘。点一下横条，或者向屏幕内侧轻拉，就能展开第二桌面。输入关键词搜索，按 Enter 打开第一项。
 
-**[下载 Windows 离线安装包（EXE） · v0.0.1](https://github.com/XIYUENANXI/Windows-Desktop-Drawer/releases/download/v0.0.1/Windows-Desktop-Drawer-Setup-0.0.1.exe)** · [版本说明与校验文件](https://github.com/XIYUENANXI/Windows-Desktop-Drawer/releases/tag/v0.0.1)
+**[下载 Windows 离线安装包（EXE） · v0.0.2](https://github.com/scallionwonton/Windows-Desktop-Drawer/releases/download/v0.0.2/Windows-Desktop-Drawer-Setup-0.0.2.exe)** · [版本说明与校验文件](https://github.com/scallionwonton/Windows-Desktop-Drawer/releases/tag/v0.0.2)
 
 ## 安装与启动
 
-适用于装有 .NET Framework 4.8 的 Windows 10 / 11。只需下载 Windows-Desktop-Drawer-Setup-0.0.1.exe，可用 U 盘拷贝到离线电脑。双击后确认安装，按提示打开程序，也可以从桌面或开始菜单启动。安装器内置完整 MSI，无需联网下载组件。安装目录为当前用户的 %LOCALAPPDATA%\DesktopDrawer。首版未进行代码签名。
+适用于装有 .NET Framework 4.8 的 Windows 10 / 11。只需下载 Windows-Desktop-Drawer-Setup-0.0.2.exe，可用 U 盘拷贝到离线电脑。双击后确认安装，按提示打开程序，也可以从桌面或开始菜单启动。安装器内置完整 MSI，无需联网下载组件。安装目录为当前用户的 %LOCALAPPDATA%\DesktopDrawer。首版未进行代码签名。
 
 首次启动时横条位于主屏任务栏上方。右键横条进入设置。如果横条暂时隐藏，点击系统托盘里的抽屉图标也能打开面板。
 
@@ -16,7 +16,7 @@
 
 | 需求 | 操作 |
 | --- | --- |
-| 快速查找 | 打开即搜索，支持名称和路径。Ctrl+F 聚焦搜索框，Enter 打开首项，Esc 清空搜索或收起。 |
+| 快速查找 | 在任意分组输入关键词，全局搜索本机文件、目录、应用和路径。Ctrl+F 聚焦搜索框，Enter 打开首项，Esc 清空搜索或收起。 |
 | 同步桌面 | 自动读取个人桌面与公共桌面的顶层项目，跟踪新增、改名和删除。每 20 秒补查，F5 可刷新图标。 |
 | 批量添加 | 从资源管理器拖入或复制后按 Ctrl+V。文件和文件夹选择窗口都支持多选。 |
 | 整理分组 | 点击分类栏右侧的「＋」创建分组。Ctrl 点选或 Shift 连选后右键批量归组，一个项目可属于多个分组。 |
@@ -25,6 +25,12 @@
 | 调整停靠 | 沿屏幕边缘拖动横条，长按可换边。支持四边停靠、锁定位置、调整长度和透明度。 |
 | 避免遮挡 | 主屏前台应用最大化或全屏时自动隐藏横条，普通窗口下仍可使用。 |
 | 个性化 | 六种横条样式、六款面板背景，分别设置透明度。支持登录后自动启动、托盘管理和退出。 |
+
+## 全局搜索
+
+启动后在后台扫描本机固定磁盘，优先处理桌面、文档和开始菜单。匹配文件名、文件夹名和路径，不读取文件正文。索引只在本机内存中存在，跳过隐藏、系统、无访问权限的项目以及目录链接的递归遍历。首次扫描期间先显示已找到的项目。
+
+搜索优先显示抽屉内匹配项，然后补充最多 60 个磁盘结果。按 F5 可请求重新扫描。清空关键词返回原分组。可以右键磁盘结果打开所在位置或加入抽屉。
 
 ## 自定义背景和横条
 
@@ -60,6 +66,8 @@
 ~~~
 
 Setup.cs 提供离线安装界面。打包使用 Windows Installer 和 makecab。Drawer.cs 是 WPF 主程序，IconArt.cs 可重新生成 Drawer.ico 和 preview.png。构建不需要个人配置或桌面文件。
+
+
 
 
 
